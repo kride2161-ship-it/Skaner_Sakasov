@@ -20,6 +20,9 @@
     <!-- Библиотека для генерации штрих-кодов (Code 128) -->
     <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
 
+    <!-- OCR-движок для считывания крупных букв и цифр (например, PC3948-712-6049218-834) прямо камерой -->
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+
     <style>
         /* Базовые настройки и цветовая схема в духе логотипа ПринтКрафт (Светлая тема + Жидкое стекло) */
         body {
@@ -203,7 +206,7 @@
                     <svg class="w-5 h-5 text-[#ea580c]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M12 4v1m6 11h2m-6 0h-2v4m0-11v3m0 0h.01M12 12h4.01M16 20h4M4 12h4m12 0h.01M5 8h2a1 1 0 001-1V5a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1zm12 0h2a1 1 0 001-1V5a1 1 0 00-1-1h-2a1 1 0 00-1 1v2a1 1 0 001 1zM5 20h2a1 1 0 001-1v-2a1 1 0 00-1-1H5a1 1 0 00-1 1v2a1 1 0 001 1z" />
                     </svg>
-                    <h2 class="font-bold text-slate-800 text-base">Сканер штрих-кодов</h2>
+                    <h2 class="font-bold text-slate-800 text-base">Сканер кода (буквы и цифры)</h2>
                 </div>
                 <div class="flex items-center gap-1.5">
                     <label for="barcodeImageInput" class="cursor-pointer text-xs font-bold px-3 py-1.5 rounded-xl bg-orange-500/15 hover:bg-orange-500/25 text-orange-800 border border-orange-300/60 shadow-sm transition">
@@ -330,9 +333,12 @@
 
             <!-- Предпросмотр этикетки со штрих-кодом -->
             <div class="bg-white rounded-2xl p-4 border-2 border-dashed border-slate-300 flex flex-col items-center justify-center mb-4">
-                <span class="text-[10px] font-black tracking-widest uppercase text-slate-400 mb-1">ПРИНТКРАФТ • ЭТИКЕТКА ЗАКАЗА</span>
-                <svg id="barcodePreviewSvg" class="max-w-full h-auto"></svg>
-                <p id="previewRecipientLabel" class="text-xs font-bold text-slate-700 mt-1">Получатель: Витя</p>
+                <span class="text-[17px] font-black tracking-wider uppercase text-black mb-1">ПРИНТКРАФТ • ЗАКАЗ</span>
+                <div id="textCodePreviewBox" class="w-full py-3 px-2 my-1 border-y-2 border-black text-center bg-white">
+                    <span id="previewOrderCodeText" class="text-[22px] sm:text-[24px] font-black tracking-wider text-black break-all select-all">PC3948-712-6049218-834</span>
+                </div>
+                <svg id="barcodePreviewSvg" class="hidden"></svg>
+                <p id="previewRecipientLabel" class="text-[18px] font-black text-black mt-1">ПОЛУЧАТЕЛЬ: ВИТЯ</p>
             </div>
 
             <!-- Кнопка скачивания -->
@@ -340,7 +346,7 @@
                 <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
                 </svg>
-                <span>Скачать штрих-код (PNG)</span>
+                <span>Скачать код (PNG)</span>
             </button>
         </div>
     </div>
@@ -384,9 +390,60 @@
         let lastScannedCode = "";
         let lastScanTimestamp = 0;
         let nativeDetectorInterval = null;
+        let ocrWorkerPromise = null;
+        let ocrLoopBusy = false;
+
+        // Получаем готовый OCR-воркер для распознавания крупных букв и цифр (латиница + цифры + дефис)
+        async function getOcrWorker() {
+            if (!ocrWorkerPromise) {
+                ocrWorkerPromise = (async () => {
+                    const worker = await Tesseract.createWorker('eng', 1, {
+                        logger: () => {}
+                    });
+                    await worker.setParameters({
+                        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-',
+                        tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK
+                    });
+                    return worker;
+                })();
+            }
+            return ocrWorkerPromise;
+        }
+
+        // Извлекаем код формата PC3948-712-6049218-834 или любой крупный буквенно-цифровой код из распознанного текста
+        function extractOrderCodeFromText(rawText) {
+            if (!rawText) return null;
+            const upper = rawText.toUpperCase();
+
+            // Ищем шаблон вида PC3948-712-6049218-834 (с возможными пробелами вокруг дефисов при распознавании)
+            const structuredMatch = upper.match(/\b[A-Z]{1,4}\s*\d{3,6}\s*[-–—]\s*\d{2,5}\s*[-–—]\s*\d{4,9}\s*[-–—]\s*\d{2,5}\b/);
+            if (structuredMatch) {
+                return structuredMatch[0].replace(/\s+/g, '').replace(/[–—]/g, '-');
+            }
+
+            // Проверяем известные коды из базы
+            const compactAll = upper.replace(/[^A-Z0-9-]/g, '');
+            for (const knownKey of Object.keys(ordersDatabase)) {
+                const cleanKnown = knownKey.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+                if (cleanKnown.length >= 6 && compactAll.includes(cleanKnown)) {
+                    return knownKey;
+                }
+            }
+
+            // Ищем любой длинный буквенно-цифровой код (минимум 7 символов с буквами и цифрами)
+            const tokens = upper.split(/[^A-Z0-9-]+/).filter(t => t.replace(/-/g, '').length >= 7);
+            for (const tok of tokens) {
+                const cleanTok = tok.replace(/^-+|-+$/g, '');
+                if (/[A-Z]/.test(cleanTok) && /\d/.test(cleanTok) && cleanTok.replace(/-/g, '').length >= 7) {
+                    return cleanTok;
+                }
+            }
+
+            return null;
+        }
 
         // =========================================================================
-        // 2. ИНИЦИАЛИЗАЦИЯ КАМЕРЫ И УСИЛЕННОГО СКАНЕРА ШТРИХ-КОДОВ (CODE_128)
+        // 2. ИНИЦИАЛИЗАЦИЯ КАМЕРЫ И СКАНЕРА КРУПНЫХ БУКВ И ЦИФР
         // =========================================================================
         
         window.addEventListener('DOMContentLoaded', () => {
@@ -403,16 +460,11 @@
             laser.classList.remove('hidden');
 
             if (!html5QrCode) {
-                // Явно указываем поддержку всех форматов 1D-штрихкодов (включая CODE_128) и отключаем экспериментальные баги
                 const formatsToSupport = [
                     Html5QrcodeSupportedFormats.CODE_128,
                     Html5QrcodeSupportedFormats.CODE_39,
                     Html5QrcodeSupportedFormats.EAN_13,
-                    Html5QrcodeSupportedFormats.EAN_8,
-                    Html5QrcodeSupportedFormats.QR_CODE,
-                    Html5QrcodeSupportedFormats.UPC_A,
-                    Html5QrcodeSupportedFormats.UPC_E,
-                    Html5QrcodeSupportedFormats.ITF
+                    Html5QrcodeSupportedFormats.QR_CODE
                 ];
                 html5QrCode = new Html5Qrcode("reader", {
                     formatsToSupport: formatsToSupport,
@@ -421,12 +473,12 @@
             }
 
             if (isScanning) {
+                startTextOcrLoop();
                 return;
             }
 
-            // Без узкого qrbox длинные штрих-коды вроде PC3948-712-6049218-834 считываются по всей ширине кадра!
             const config = {
-                fps: 20,
+                fps: 15,
                 disableFlip: false,
                 videoConstraints: {
                     facingMode: "environment",
@@ -444,34 +496,87 @@
             ).then(() => {
                 isScanning = true;
                 startNativeBarcodeFallback();
+                startTextOcrLoop();
             }).catch((err) => {
                 console.warn("Не удалось запустить заднюю камеру с HD, пробуем стандартный режим:", err);
                 html5QrCode.start(
                     { facingMode: "user" },
-                    { fps: 15 },
+                    { fps: 12 },
                     onScanSuccess,
                     onScanFailure
                 ).then(() => {
                     isScanning = true;
                     startNativeBarcodeFallback();
+                    startTextOcrLoop();
                 }).catch((err2) => {
                     isScanning = false;
                     laser.classList.add('hidden');
                     placeholder.classList.remove('hidden');
-                    statusText.textContent = "Нет доступа к камере. Разрешите камеру или выберите фото штрих-кода кнопкой «Из фото».";
+                    statusText.textContent = "Нет доступа к камере. Разрешите камеру или выберите фото с крупными буквами и цифрами кнопкой «Из фото».";
                 });
             });
         }
 
+        // Цикл распознавания крупных букв и цифр с видеопотока камеры
+        function startTextOcrLoop() {
+            clearInterval(nativeDetectorInterval);
+            const captureCanvas = document.createElement('canvas');
+            const ctx = captureCanvas.getContext('2d');
+
+            nativeDetectorInterval = setInterval(async () => {
+                if (!isScanning || ocrLoopBusy) return;
+                const video = document.querySelector('#reader video');
+                if (!video || video.readyState < video.HAVE_CURRENT_DATA || !video.videoWidth) return;
+
+                ocrLoopBusy = true;
+                try {
+                    // Берём центральную горизонтальную полосу кадра, где находятся крупные буквы и цифры
+                    const srcW = video.videoWidth;
+                    const srcH = video.videoHeight;
+                    const cropW = Math.floor(srcW * 0.9);
+                    const cropH = Math.floor(srcH * 0.45);
+                    const cropX = Math.floor((srcW - cropW) / 2);
+                    const cropY = Math.floor((srcH - cropH) / 2);
+
+                    captureCanvas.width = 900;
+                    captureCanvas.height = Math.max(220, Math.floor((cropH / cropW) * 900));
+
+                    ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, captureCanvas.width, captureCanvas.height);
+
+                    // Высококонтрастная бинаризация для чёткого чтения жирных символов
+                    const imgData = ctx.getImageData(0, 0, captureCanvas.width, captureCanvas.height);
+                    const data = imgData.data;
+                    for (let i = 0; i < data.length; i += 4) {
+                        const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+                        const val = gray > 140 ? 255 : 0;
+                        data[i] = val;
+                        data[i + 1] = val;
+                        data[i + 2] = val;
+                    }
+                    ctx.putImageData(imgData, 0, 0);
+
+                    const worker = await getOcrWorker();
+                    const { data: { text } } = await worker.recognize(captureCanvas);
+                    const detectedCode = extractOrderCodeFromText(text);
+                    if (detectedCode) {
+                        onScanSuccess(detectedCode);
+                    }
+                } catch (e) {
+                    // Игнорируем временные сбои кадров
+                } finally {
+                    ocrLoopBusy = false;
+                }
+            }, 900);
+        }
+
         // Дополнительный быстрый цикл распознавания через встроенный аппаратный BarcodeDetector браузера (если доступен)
         function startNativeBarcodeFallback() {
-            clearInterval(nativeDetectorInterval);
             if ('BarcodeDetector' in window) {
                 try {
                     const detector = new BarcodeDetector({
                         formats: ['code_128', 'code_39', 'ean_13', 'ean_8', 'qr_code', 'itf', 'upc_a']
                     });
-                    nativeDetectorInterval = setInterval(async () => {
+                    setInterval(async () => {
                         if (!isScanning) return;
                         const video = document.querySelector('#reader video');
                         if (video && video.readyState === video.HAVE_ENOUGH_DATA) {
@@ -482,34 +587,48 @@
                                 }
                             } catch (e) {}
                         }
-                    }, 220);
-                } catch (e) {
-                    console.warn("Native BarcodeDetector недоступен:", e);
-                }
+                    }, 300);
+                } catch (e) {}
             }
         }
 
-        // Сканирование загруженного файла (например, скачанной этикетки из галереи)
+        // Сканирование загруженного файла (распознаёт крупные буквы и цифры с картинки)
         async function scanFromImageFile(event) {
             const file = event.target.files[0];
             if (!file) return;
 
             try {
-                // 1. Сначала пробуем нативный BarcodeDetector на картинке
-                if ('BarcodeDetector' in window) {
-                    const bitmap = await createImageBitmap(file);
-                    const detector = new BarcodeDetector({
-                        formats: ['code_128', 'code_39', 'ean_13', 'qr_code']
-                    });
-                    const results = await detector.detect(bitmap);
-                    if (results && results.length > 0 && results[0].rawValue) {
-                        onScanSuccess(results[0].rawValue);
-                        event.target.value = '';
-                        return;
-                    }
+                const bitmap = await createImageBitmap(file);
+                const canvas = document.createElement('canvas');
+                const scale = Math.min(2.5, Math.max(1.5, 1400 / Math.max(bitmap.width, 1)));
+                canvas.width = Math.floor(bitmap.width * scale);
+                canvas.height = Math.floor(bitmap.height * scale);
+                const ctx = canvas.getContext('2d');
+                ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+
+                // Повышаем контраст для надёжного чтения крупных букв и цифр
+                const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                const data = imgData.data;
+                for (let i = 0; i < data.length; i += 4) {
+                    const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+                    const val = gray > 145 ? 255 : 0;
+                    data[i] = val;
+                    data[i + 1] = val;
+                    data[i + 2] = val;
+                }
+                ctx.putImageData(imgData, 0, 0);
+
+                const worker = await getOcrWorker();
+                const { data: { text } } = await worker.recognize(canvas);
+                const extracted = extractOrderCodeFromText(text);
+
+                if (extracted) {
+                    onScanSuccess(extracted);
+                    event.target.value = '';
+                    return;
                 }
 
-                // 2. Затем пробуем через html5-qrcode (если камера запущена — временно ставим на паузу)
+                // Резервная проверка на случай если на картинке есть штрих-код
                 if (html5QrCode && isScanning) {
                     await html5QrCode.stop();
                     isScanning = false;
@@ -531,8 +650,8 @@
                 resultBox.classList.add('bg-amber-50/90', 'border-amber-300', 'text-amber-950');
                 iconBox.className = "w-10 h-10 rounded-xl flex items-center justify-center shrink-0 mt-0.5 bg-orange-500 text-white shadow-sm";
                 iconBox.innerHTML = `<span class="font-black text-lg">!</span>`;
-                mainText.textContent = "Не удалось распознать штрих-код на фото";
-                subText.textContent = "Попробуйте навести камеру на экран или введите номер заказа вручную.";
+                mainText.textContent = "Не удалось распознать текст на фото";
+                subText.textContent = "Наведите камеру на крупные буквы и цифры или введите код вручную.";
                 startScanner();
             }
             event.target.value = '';
@@ -746,97 +865,87 @@
             updateBarcodePreview();
         }
 
-        function updateBarcodePreview() {
-            const code = document.getElementById('genOrderCode').value.trim() || "PC3948-712-6049218-834";
-            const recipient = document.getElementById('genRecipientName').value.trim() || "Витя";
-
-            // Сохраняем в базу текущей сессии, чтобы при сканировании сразу знало имя получателя
-            ordersDatabase[code] = {
-                orderId: code,
-                recipient: recipient
-            };
-
-            document.getElementById('previewRecipientLabel').textContent = `Получатель: ${recipient}`;
-
-            try {
-                JsBarcode("#barcodePreviewSvg", code, {
-                    format: "CODE128",
-                    lineColor: "#0f172a",
-                    width: 1.8,
-                    height: 65,
-                    displayValue: true,
-                    fontSize: 13,
-                    font: "Inter",
-                    background: "#ffffff"
-                });
-            } catch (e) {
-                console.warn("Ошибка отрисовки штрих-кода:", e);
-            }
+        // Приводим строку к безопасным буквам (латиница) и цифрам для стандартного штрих-кода CODE128
+        function toAsciiCode128(text) {
+            const cleaned = text
+                .trim()
+                .toUpperCase()
+                .replace(/[^A-Z0-9\-]/g, '');
+            return cleaned || "PC3948-712-6049218-834";
         }
 
-        // Генерация красивой PNG-этикетки со штрих-кодом и скачивание на устройство
-        function downloadBarcodeImage() {
-            const code = document.getElementById('genOrderCode').value.trim() || "PC3948-712-6049218-834";
+        function updateBarcodePreview() {
+            const rawCode = document.getElementById('genOrderCode').value.trim() || "PC3948-712-6049218-834";
+            const code = rawCode.toUpperCase();
             const recipient = document.getElementById('genRecipientName').value.trim() || "Витя";
+            const barcodePayload = toAsciiCode128(code);
+
+            // Сохраняем в базу текущей сессии
+            ordersDatabase[code] = { orderId: code, recipient: recipient };
+            ordersDatabase[barcodePayload] = { orderId: code, recipient: recipient };
+
+            document.getElementById('previewOrderCodeText').textContent = code;
+            document.getElementById('previewRecipientLabel').textContent = `ПОЛУЧАТЕЛЬ: ${recipient.toUpperCase()}`;
+        }
+
+        // Генерация высококонтрастной PNG-этикетки с крупными жирными буквами и цифрами (от 17px+)
+        function downloadBarcodeImage() {
+            const rawCode = document.getElementById('genOrderCode').value.trim() || "PC3948-712-6049218-834";
+            const code = rawCode.toUpperCase();
+            const recipient = document.getElementById('genRecipientName').value.trim() || "Витя";
+            const barcodePayload = toAsciiCode128(code);
 
             // Регистрируем заказ в базе
             ordersDatabase[code] = { orderId: code, recipient: recipient };
+            ordersDatabase[barcodePayload] = { orderId: code, recipient: recipient };
 
-            const svgElement = document.getElementById('barcodePreviewSvg');
-            const svgData = new XMLSerializer().serializeToString(svgElement);
             const canvas = document.createElement("canvas");
             const ctx = canvas.getContext("2d");
 
-            const img = new Image();
-            const svgBlob = new Blob([svgData], { type: "image/svg+xml;charset=utf-8" });
-            const url = URL.createObjectURL(svgBlob);
+            // Крупный холст с жирными буквами и цифрами, которые отлично печатаются на мини-принтере и читаются камерой
+            canvas.width = 760;
+            canvas.height = 360;
 
-            img.onload = function () {
-                const padding = 36;
-                canvas.width = Math.max(img.width + padding * 2, 420);
-                canvas.height = img.height + 125;
+            ctx.imageSmoothingEnabled = false;
 
-                // Белый фон этикетки
-                ctx.fillStyle = "#ffffff";
-                ctx.fillRect(0, 0, canvas.width, canvas.height);
+            // Чисто белый фон
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-                // Тонкая рамка этикетки
-                ctx.strokeStyle = "#cbd5e1";
-                ctx.lineWidth = 3;
-                ctx.strokeRect(8, 8, canvas.width - 16, canvas.height - 16);
+            // Жирная рамка по краю
+            ctx.strokeStyle = "#000000";
+            ctx.lineWidth = 6;
+            ctx.strokeRect(10, 10, canvas.width - 20, canvas.height - 20);
 
-                // Шапка этикетки ПринтКрафт
-                ctx.fillStyle = "#0f172a";
-                ctx.font = "900 18px Inter, sans-serif";
-                ctx.textAlign = "center";
-                ctx.fillText("ПРИНТКРАФТ • ЗАКАЗ ПВЗ", canvas.width / 2, 38);
+            // Заголовок крупным жирным шрифтом (24px)
+            ctx.fillStyle = "#000000";
+            ctx.font = "900 24px Arial, sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText("ПРИНТКРАФТ • ЗАКАЗ ПВЗ", canvas.width / 2, 54);
 
-                // Оранжевая акцентная полоска
-                ctx.fillStyle = "#ea580c";
-                ctx.fillRect(canvas.width / 2 - 60, 46, 120, 3);
+            // Разделительная линия
+            ctx.fillStyle = "#000000";
+            ctx.fillRect(36, 74, canvas.width - 72, 4);
 
-                // Сам штрих-код по центру
-                const barcodeX = (canvas.width - img.width) / 2;
-                ctx.drawImage(img, barcodeX, 58);
+            // Главный крупный жирный буквенно-цифровой код для сканирования (44px, явно больше 17px)
+            ctx.font = "900 44px Arial, sans-serif";
+            ctx.fillText(code, canvas.width / 2, 165);
 
-                // Подпись получателя снизу
-                ctx.fillStyle = "#1e293b";
-                ctx.font = "700 16px Inter, sans-serif";
-                ctx.fillText(`Получатель: ${recipient}`, canvas.width / 2, img.height + 92);
+            // Вторая разделительная линия
+            ctx.fillRect(36, 205, canvas.width - 72, 4);
 
-                URL.revokeObjectURL(url);
+            // Крупная жирная подпись получателя (30px)
+            ctx.font = "900 30px Arial, sans-serif";
+            ctx.fillText(`ПОЛУЧАТЕЛЬ: ${recipient.toUpperCase()}`, canvas.width / 2, 275);
 
-                // Скачивание файла
-                const pngUrl = canvas.toDataURL("image/png");
-                const downloadLink = document.createElement("a");
-                downloadLink.href = pngUrl;
-                downloadLink.download = `PrintKraft_${recipient}_${code}.png`;
-                document.body.appendChild(downloadLink);
-                downloadLink.click();
-                document.body.removeChild(downloadLink);
-            };
-
-            img.src = url;
+            // Скачивание файла
+            const pngUrl = canvas.toDataURL("image/png");
+            const downloadLink = document.createElement("a");
+            downloadLink.href = pngUrl;
+            downloadLink.download = `PrintKraft_${recipient}_${code}.png`;
+            document.body.appendChild(downloadLink);
+            downloadLink.click();
+            document.body.removeChild(downloadLink);
         }
 
         // =========================================================================
