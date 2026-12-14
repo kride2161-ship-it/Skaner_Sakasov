@@ -11,17 +11,11 @@
     <!-- Шрифт Inter для идеальной читаемости -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
     
-    <!-- Библиотека для сканирования штрих-кодов и QR-кодов через камеру -->
-    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
-    
-    <!-- Библиотека ZXing как резервный высокоточный декодер для 1D штрих-кодов (Code 128) -->
-    <script src="https://unpkg.com/@zxing/library@0.20.0/umd/index.min.js"></script>
-
-    <!-- Библиотека для генерации штрих-кодов (Code 128) -->
-    <script src="https://cdn.jsdelivr.net/npm/jsbarcode@3.11.6/dist/JsBarcode.all.min.js"></script>
+    <!-- Библиотека для работы с камерой -->
+    <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js" defer></script>
 
     <!-- OCR-движок для считывания крупных букв и цифр (например, PC3948-712-6049218-834) прямо камерой -->
-    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
 
     <style>
         /* Базовые настройки и цветовая схема в духе логотипа ПринтКрафт (Светлая тема + Жидкое стекло) */
@@ -395,16 +389,25 @@
 
         // Получаем готовый OCR-воркер для распознавания крупных букв и цифр (латиница + цифры + дефис)
         async function getOcrWorker() {
+            if (typeof Tesseract === 'undefined') {
+                return null;
+            }
             if (!ocrWorkerPromise) {
                 ocrWorkerPromise = (async () => {
-                    const worker = await Tesseract.createWorker('eng', 1, {
-                        logger: () => {}
-                    });
-                    await worker.setParameters({
-                        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-',
-                        tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK
-                    });
-                    return worker;
+                    try {
+                        const worker = await Tesseract.createWorker('eng', 1, {
+                            logger: () => {}
+                        });
+                        await worker.setParameters({
+                            tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-',
+                            tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK
+                        });
+                        return worker;
+                    } catch (err) {
+                        console.warn("OCR не загружен (ограничения сети/CSP на GitHub):", err);
+                        ocrWorkerPromise = null;
+                        return null;
+                    }
                 })();
             }
             return ocrWorkerPromise;
@@ -455,6 +458,13 @@
             const placeholder = document.getElementById('cameraPlaceholder');
             const statusText = document.getElementById('cameraStatusText');
             const laser = document.getElementById('laserOverlay');
+
+            if (typeof Html5Qrcode === 'undefined') {
+                laser.classList.add('hidden');
+                placeholder.classList.remove('hidden');
+                statusText.textContent = "Модуль камеры загружается или заблокирован. Используйте кнопку «Из фото» или ручной ввод ниже.";
+                return;
+            }
 
             placeholder.classList.add('hidden');
             laser.classList.remove('hidden');
@@ -556,6 +566,7 @@
                     ctx.putImageData(imgData, 0, 0);
 
                     const worker = await getOcrWorker();
+                    if (!worker) return;
                     const { data: { text } } = await worker.recognize(captureCanvas);
                     const detectedCode = extractOrderCodeFromText(text);
                     if (detectedCode) {
@@ -619,26 +630,32 @@
                 ctx.putImageData(imgData, 0, 0);
 
                 const worker = await getOcrWorker();
-                const { data: { text } } = await worker.recognize(canvas);
-                const extracted = extractOrderCodeFromText(text);
+                if (worker) {
+                    const { data: { text } } = await worker.recognize(canvas);
+                    const extracted = extractOrderCodeFromText(text);
 
-                if (extracted) {
-                    onScanSuccess(extracted);
-                    event.target.value = '';
-                    return;
+                    if (extracted) {
+                        onScanSuccess(extracted);
+                        event.target.value = '';
+                        return;
+                    }
                 }
 
                 // Резервная проверка на случай если на картинке есть штрих-код
-                if (html5QrCode && isScanning) {
-                    await html5QrCode.stop();
-                    isScanning = false;
+                if (typeof Html5Qrcode !== 'undefined') {
+                    if (html5QrCode && isScanning) {
+                        await html5QrCode.stop();
+                        isScanning = false;
+                    }
+                    if (!html5QrCode) {
+                        html5QrCode = new Html5Qrcode("reader");
+                    }
+                    const decodedText = await html5QrCode.scanFile(file, true);
+                    onScanSuccess(decodedText);
+                    startScanner();
+                } else {
+                    throw new Error("OCR недоступен");
                 }
-                if (!html5QrCode) {
-                    html5QrCode = new Html5Qrcode("reader");
-                }
-                const decodedText = await html5QrCode.scanFile(file, true);
-                onScanSuccess(decodedText);
-                startScanner();
             } catch (err) {
                 console.warn("Ошибка чтения файла:", err);
                 const resultBox = document.getElementById('scanResultBox');
@@ -659,6 +676,10 @@
 
         function toggleScanner() {
             clearInterval(nativeDetectorInterval);
+            if (typeof Html5Qrcode === 'undefined') {
+                startScanner();
+                return;
+            }
             if (html5QrCode && isScanning) {
                 html5QrCode.stop().then(() => {
                     isScanning = false;
