@@ -214,10 +214,20 @@
             </div>
 
             <!-- Контейнер камеры -->
-            <div class="relative rounded-2xl overflow-hidden bg-slate-900 min-h-[260px] flex items-center justify-center shadow-inner border border-white/60">
+            <div onclick="refocusCamera()" title="Нажмите для фокусировки" class="relative rounded-2xl overflow-hidden bg-slate-900 min-h-[260px] flex items-center justify-center shadow-inner border border-white/60 cursor-pointer">
                 <div id="reader" class="w-full"></div>
                 <div id="laserOverlay" class="scanner-laser"></div>
                 
+                <!-- Подсказка и кнопка выбора объектива -->
+                <div id="cameraControlsBar" class="hidden absolute bottom-2.5 left-2.5 right-2.5 z-20 flex items-center justify-between gap-2 pointer-events-auto">
+                    <button type="button" onclick="event.stopPropagation(); switchNextCamera();" id="switchLensBtn" class="px-3 py-1.5 rounded-xl bg-slate-900/75 hover:bg-slate-900 text-white text-[11px] font-bold backdrop-blur-md border border-white/25 shadow">
+                        🔄 Сменить камеру
+                    </button>
+                    <button type="button" onclick="event.stopPropagation(); refocusCamera();" id="focusHintBtn" class="px-3 py-1.5 rounded-xl bg-orange-500/85 hover:bg-orange-500 text-white text-[11px] font-bold backdrop-blur-md border border-white/25 shadow">
+                        🎯 Фокус
+                    </button>
+                </div>
+
                 <!-- Заглушка если камера еще не запущена или нет доступа -->
                 <div id="cameraPlaceholder" class="hidden absolute inset-0 bg-slate-900/90 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center text-white z-30">
                     <svg class="w-10 h-10 text-orange-400 mb-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -386,6 +396,8 @@
         let nativeDetectorInterval = null;
         let ocrWorkerPromise = null;
         let ocrLoopBusy = false;
+        let availableCameras = [];
+        let currentCameraIndex = 0;
 
         // Получаем готовый OCR-воркер для распознавания крупных букв и цифр (латиница + цифры + дефис)
         async function getOcrWorker() {
@@ -454,17 +466,241 @@
             startScanner();
         });
 
-        function startScanner() {
+        // Принудительная фокусировка камеры при тапе или кнопке "Фокус"
+        async function refocusCamera() {
+            const btn = document.getElementById('focusHintBtn');
+            if (btn) btn.textContent = "🎯 Фокусирую...";
+            try {
+                const video = document.querySelector('#reader video');
+                if (video && video.srcObject) {
+                    const track = video.srcObject.getVideoTracks()[0];
+                    if (track && track.getCapabilities) {
+                        const caps = track.getCapabilities();
+                        if (caps.focusMode && caps.focusMode.includes('single-shot')) {
+                            await track.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] });
+                        }
+                        setTimeout(async () => {
+                            if (caps.focusMode && caps.focusMode.includes('continuous')) {
+                                await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+                            }
+                        }, 350);
+                    }
+                }
+            } catch (e) {
+                console.warn("Ручная перефокусировка не поддерживается этим устройством:", e);
+            } finally {
+                if (btn) {
+                    setTimeout(() => { btn.textContent = "🎯 Фокус"; }, 600);
+                }
+            }
+        }
+
+        // Переключение между доступными объективами/камерами (основная, макро, фронтальная)
+        async function switchNextCamera() {
+            clearInterval(nativeDetectorInterval);
+            if (typeof Html5Qrcode === 'undefined') return;
+
+            if (availableCameras.length === 0) {
+                try {
+                    availableCameras = await Html5Qrcode.getCameras();
+                } catch (e) {}
+            }
+
+            if (availableCameras.length > 1) {
+                currentCameraIndex = (currentCameraIndex + 1) % availableCameras.length;
+            }
+
+            if (html5QrCode && isScanning) {
+                try {
+                    await html5QrCode.stop();
+                } catch (e) {}
+                isScanning = false;
+            }
+            startScanner(availableCameras[currentCameraIndex]?.id);
+        }
+
+        // Применяем оптимальные параметры автофокуса и резкости к активному видеотреку
+        async function applyOptimalCameraConstraints() {
+            try {
+                const video = document.querySelector('#reader video');
+                if (!video || !video.srcObject) return;
+                const track = video.srcObject.getVideoTracks()[0];
+                if (!track || !track.getCapabilities) return;
+
+                const caps = track.getCapabilities();
+                const advanced = [];
+
+                if (caps.focusMode && caps.focusMode.includes('continuous')) {
+                    advanced.push({ focusMode: 'continuous' });
+                }
+                if (caps.exposureMode && caps.exposureMode.includes('continuous')) {
+                    advanced.push({ exposureMode: 'continuous' });
+                }
+                if (caps.whiteBalanceMode && caps.whiteBalanceMode.includes('continuous')) {
+                    advanced.push({ whiteBalanceMode: 'continuous' });
+                }
+
+                if (advanced.length > 0) {
+                    await track.applyConstraints({ advanced });
+                }
+            } catch (e) {
+                // Игнорируем, если браузер не разрешает менять advanced constraints
+            }
+        }
+
+        async function startScanner(specificCameraId = null) {
             const placeholder = document.getElementById('cameraPlaceholder');
             const statusText = document.getElementById('cameraStatusText');
             const laser = document.getElementById('laserOverlay');
+            const controlsBar = document.getElementById('cameraControlsBar');
 
             if (typeof Html5Qrcode === 'undefined') {
                 laser.classList.add('hidden');
+                if (controlsBar) controlsBar.classList.add('hidden');
                 placeholder.classList.remove('hidden');
                 statusText.textContent = "Модуль камеры загружается или заблокирован. Используйте кнопку «Из фото» или ручной ввод ниже.";
                 return;
             }
+
+            placeholder.classList.add('hidden');
+            laser.classList.remove('hidden');
+
+            if (!html5QrCode) {
+                const formatsToSupport = [
+                    Html5QrcodeSupportedFormats.CODE_128,
+                    Html5QrcodeSupportedFormats.CODE_39,
+                    Html5QrcodeSupportedFormats.EAN_13,
+                    Html5QrcodeSupportedFormats.QR_CODE
+                ];
+                html5QrCode = new Html5Qrcode("reader", {
+                    formatsToSupport: formatsToSupport,
+                    verbose: false
+                });
+            }
+
+            if (isScanning) {
+                startTextOcrLoop();
+                return;
+            }
+
+            // Получаем список камер, чтобы выбрать основную заднюю (а не размытый ширик без автофокуса)
+            if (!specificCameraId && availableCameras.length === 0) {
+                try {
+                    availableCameras = await Html5Qrcode.getCameras();
+                    if (availableCameras.length > 0) {
+                        const backIdx = availableCameras.findIndex(c => /back|rear|environment|задн|основ/i.test(c.label));
+                        currentCameraIndex = backIdx >= 0 ? backIdx : availableCameras.length - 1;
+                        specificCameraId = availableCameras[currentCameraIndex].id;
+                    }
+                } catch (e) {}
+            }
+
+            const cameraTarget = specificCameraId ? specificCameraId : { facingMode: "environment" };
+            const config = {
+                fps: 15,
+                disableFlip: false,
+                videoConstraints: {
+                    ...(specificCameraId ? { deviceId: { exact: specificCameraId } } : { facingMode: "environment" }),
+                    width: { ideal: 1920 },
+                    height: { ideal: 1080 },
+                    focusMode: { ideal: "continuous" }
+                }
+            };
+
+            html5QrCode.start(
+                cameraTarget,
+                config,
+                onScanSuccess,
+                onScanFailure
+            ).then(async () => {
+                isScanning = true;
+                if (controlsBar) controlsBar.classList.remove('hidden');
+                await applyOptimalCameraConstraints();
+                startNativeBarcodeFallback();
+                startTextOcrLoop();
+            }).catch((err) => {
+                console.warn("Не удалось запустить камеру с FullHD, пробуем стандартный режим:", err);
+                html5QrCode.start(
+                    { facingMode: "environment" },
+                    { fps: 12 },
+                    onScanSuccess,
+                    onScanFailure
+                ).then(async () => {
+                    isScanning = true;
+                    if (controlsBar) controlsBar.classList.remove('hidden');
+                    await applyOptimalCameraConstraints();
+                    startNativeBarcodeFallback();
+                    startTextOcrLoop();
+                }).catch((err2) => {
+                    isScanning = false;
+                    laser.classList.add('hidden');
+                    if (controlsBar) controlsBar.classList.add('hidden');
+                    placeholder.classList.remove('hidden');
+                    statusText.textContent = "Нет доступа к камере. Разрешите камеру или выберите фото с крупными буквами и цифрами кнопкой «Из фото».";
+                });
+            });
+        }
+
+        // Цикл распознавания крупных букв и цифр с видеопотока камеры
+        function startTextOcrLoop() {
+            clearInterval(nativeDetectorInterval);
+            const captureCanvas = document.createElement('canvas');
+            const ctx = captureCanvas.getContext('2d');
+
+            nativeDetectorInterval = setInterval(async () => {
+                if (!isScanning || ocrLoopBusy) return;
+                const video = document.querySelector('#reader video');
+                if (!video || video.readyState < video.HAVE_CURRENT_DATA || !video.videoWidth) return;
+
+                ocrLoopBusy = true;
+                try {
+                    // Берём центральную горизонтальную полосу кадра, где находятся крупные буквы и цифры
+                    const srcW = video.videoWidth;
+                    const srcH = video.videoHeight;
+                    const cropW = Math.floor(srcW * 0.92);
+                    const cropH = Math.floor(srcH * 0.48);
+                    const cropX = Math.floor((srcW - cropW) / 2);
+                    const cropY = Math.floor((srcH - cropH) / 2);
+
+                    captureCanvas.width = 1000;
+                    captureCanvas.height = Math.max(240, Math.floor((cropH / cropW) * 1000));
+
+                    ctx.drawImage(video, cropX, cropY, cropW, cropH, 0, 0, captureCanvas.width, captureCanvas.height);
+
+                    // Адаптивный порог яркости (работает и при тусклом свете, и при бликах)
+                    const imgData = ctx.getImageData(0, 0, captureCanvas.width, captureCanvas.height);
+                    const data = imgData.data;
+                    let sumGray = 0;
+                    const pixelCount = data.length / 4;
+                    for (let i = 0; i < data.length; i += 4) {
+                        sumGray += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+                    }
+                    const avgGray = sumGray / pixelCount;
+                    const threshold = Math.max(60, Math.min(200, avgGray * 0.85));
+
+                    for (let i = 0; i < data.length; i += 4) {
+                        const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+                        const val = gray > threshold ? 255 : 0;
+                        data[i] = val;
+                        data[i + 1] = val;
+                        data[i + 2] = val;
+                    }
+                    ctx.putImageData(imgData, 0, 0);
+
+                    const worker = await getOcrWorker();
+                    if (!worker) return;
+                    const { data: { text } } = await worker.recognize(captureCanvas);
+                    const detectedCode = extractOrderCodeFromText(text);
+                    if (detectedCode) {
+                        onScanSuccess(detectedCode);
+                    }
+                } catch (e) {
+                    // Игнорируем временные сбои кадров
+                } finally {
+                    ocrLoopBusy = false;
+                }
+            }, 850);
+        }
 
             placeholder.classList.add('hidden');
             laser.classList.remove('hidden');
